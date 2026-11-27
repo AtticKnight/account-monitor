@@ -1,0 +1,45 @@
+name: Verify ordered receivable limits
+on:
+  push:
+    branches: [verify/ordered-receivable-limit]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Reproduce all four order failures against the upstream controller
+        env:
+          CONTROLLER: src/main/kotlin/cash/atto/monitor/receivable/ReceivableController.kt
+        run: |
+          cp "$CONTROLLER" "$RUNNER_TEMP/fixed-controller.kt"
+          git show a2c04984e86ac770d7acb3442650a6e7b02c9a6d:"$CONTROLLER" > "$CONTROLLER"
+          if ./gradlew --no-daemon test --tests 'cash.atto.monitor.receivable.ReceivableControllerTest'; then
+            echo 'The new regression tests unexpectedly passed on the old controller.'
+            exit 1
+          fi
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          report = Path('build/test-results/test/TEST-cash.atto.monitor.receivable.ReceivableControllerTest.xml')
+          root = ET.parse(report).getroot()
+          failed = [case for case in root.findall('testcase') if case.find('failure') is not None]
+          assert len(failed) == 4 and root.get('errors') == '0', (len(failed), root.attrib)
+          assert all('AssertionFailedError' in case.find('failure').get('type', '') for case in failed)
+          print('Confirmed incorrect top-two results for the four supported sort orders.')
+          PY
+          cp "$RUNNER_TEMP/fixed-controller.kt" "$CONTROLLER"
+      - name: Verify the fixed controller through the same endpoint method
+        run: ./gradlew --no-daemon test --tests 'cash.atto.monitor.receivable.ReceivableControllerTest'
+      - name: Run the existing monitor test suite, including local service integration
+        run: ./gradlew --no-daemon test --rerun
